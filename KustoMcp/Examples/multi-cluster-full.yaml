@@ -1,0 +1,446 @@
+server:
+  name: "kusto-mcp-enhanced"
+  version: "0.1.0"
+
+clusters:
+  app-logs:
+    clusterUri: "https://mycluster.westus2.kusto.windows.net"
+    database: "AppLogs"
+    auth:
+      method: default
+    queryTimeoutSeconds: 300
+
+  incidents:
+    clusterUri: "https://myincidents.kusto.windows.net"
+    database: "IncidentData"
+    auth:
+      method: default
+    queryTimeoutSeconds: 300
+
+safety:
+  blockDangerousPatterns: true
+  additionalBlockedPatterns: []
+  allowedPatterns: []
+
+resultFormat:
+  style: markdown_table
+  maxRows: 100
+  maxCellLength: 200
+
+schemaTips:
+  app-logs: |
+    Application Logs tables:
+    - AppEvents: Timestamp, Level, Message, ExceptionType, ExceptionMessage, StackTrace, TraceId, SpanId, ServiceName, Region, Host
+    - HttpRequests: Timestamp, Host, Method, Path, StatusCode, DurationMs, TraceId, SpanId, UserAgent, Region, ServiceName
+    - OutboundRequests: Timestamp, Host, Method, Path, StatusCode, DurationMs, TraceId, SpanId, Region, ServiceName
+    Tips:
+    - AppEvents uses 'Message' for log message content.
+    - For region filtering, use 'Region' column.
+
+  incidents: |
+    Incident tables:
+    - IncidentsSnapshot(): IncidentId, Title, Status, Severity, CreateDate, ModifiedDate, OwningTeamName
+    - IncidentDescriptions: IncidentId, Date, ChangedBy, Text
+    Tips:
+    - IncidentsSnapshot() is a function (use parentheses).
+
+tools:
+  - name: search_errors
+    type: templated
+    description: "Search for application exceptions and HTTP errors with optional scope filters."
+    cluster: app-logs
+    schemaTipsRef: app-logs
+    parameters:
+      - name: serviceName
+        type: string
+        required: false
+        description: "Service name to filter by"
+      - name: errorType
+        type: enum
+        required: false
+        default: "all"
+        allowedValues: ["exceptions", "http", "all"]
+      - name: statusFilter
+        type: enum
+        required: false
+        default: "all"
+        allowedValues: ["all", "5xx", "4xx"]
+      - name: startTime
+        type: datetime
+        required: false
+        default: "@now-24h"
+      - name: endTime
+        type: datetime
+        required: false
+        default: "@now"
+      - name: topN
+        type: int
+        required: false
+        default: 20
+        validation:
+          min: 1
+          max: 100
+    computedParameters:
+      - name: statusClause
+        switch:
+          on: statusFilter
+          cases:
+            all: "| where StatusCode >= 400"
+            5xx: "| where StatusCode >= 500"
+            4xx: "| where StatusCode >= 400 and StatusCode < 500"
+          default: "| where StatusCode >= 400"
+    queries:
+      - name: exceptions
+        title: "## Exception Summary"
+        condition: "errorType == 'exceptions' || errorType == 'all'"
+        kql: |
+          AppEvents
+          | where Timestamp between ({{startTime}} .. {{endTime}})
+          {{#if serviceName}}| where ServiceName has {{serviceName}}{{/if}}
+          | where Level == "Error"
+          | where isnotempty(ExceptionType)
+          | summarize
+              Count = count(),
+              FirstSeen = min(Timestamp),
+              LastSeen = max(Timestamp),
+              SampleMessage = any(ExceptionMessage),
+              SampleTraceId = any(TraceId)
+              by ExceptionType
+          | order by LastSeen desc
+          | take {{topN}}
+      - name: http_errors
+        title: "## HTTP Error Summary"
+        condition: "errorType == 'http' || errorType == 'all'"
+        kql: |
+          HttpRequests
+          | where Timestamp between ({{startTime}} .. {{endTime}})
+          {{#if serviceName}}| where ServiceName has {{serviceName}}{{/if}}
+          {{statusClause}}
+          | summarize
+              Count = count(),
+              FirstSeen = min(Timestamp),
+              LastSeen = max(Timestamp),
+              SamplePath = any(Path),
+              SampleTraceId = any(TraceId)
+              by StatusCode
+          | order by LastSeen desc
+          | take {{topN}}
+    responseTemplate: |
+      ### Error Search Results ###
+
+      {{results}}
+
+  - name: detect_aggregate_errors
+    type: templated
+    description: "Detect and summarize aggregate errors across regions and services with pagination."
+    cluster: app-logs
+    schemaTipsRef: app-logs
+    resultFormat:
+      style: markdown_table
+      maxRows: 100
+      maxCellLength: 220
+    parameters:
+      - name: errorType
+        type: enum
+        required: false
+        default: "all"
+        allowedValues: ["exceptions", "http", "all"]
+      - name: region
+        type: string
+        required: false
+      - name: serviceName
+        type: string
+        required: false
+      - name: startTime
+        type: datetime
+        required: false
+        default: "@now-24h"
+      - name: endTime
+        type: datetime
+        required: false
+        default: "@now"
+      - name: timeBin
+        type: timespan
+        required: false
+        default: "1h"
+      - name: minCount
+        type: int
+        required: false
+        default: 1
+        validation:
+          min: 1
+          max: 100000
+      - name: sortBy
+        type: enum
+        required: false
+        default: "count_desc"
+        allowedValues: ["count_desc", "time_desc"]
+      - name: page
+        type: int
+        required: false
+        default: 1
+        validation:
+          min: 1
+          max: 1000
+      - name: pageSize
+        type: int
+        required: false
+        default: 50
+        validation:
+          min: 1
+          max: 100
+    computedParameters:
+      - name: errorTypeClause
+        switch:
+          on: errorType
+          cases:
+            all: ""
+            exceptions: "| where ErrorSource == 'exception'"
+            http: "| where ErrorSource == 'http'"
+          default: ""
+      - name: sortClause
+        switch:
+          on: sortBy
+          cases:
+            count_desc: "| order by ErrorCount desc, TimeBucket desc"
+            time_desc: "| order by TimeBucket desc, ErrorCount desc"
+          default: "| order by ErrorCount desc, TimeBucket desc"
+    queries:
+      - name: aggregate_metadata
+        title: "## Aggregate Summary"
+        kql: |
+          let exceptions = AppEvents
+          | where Timestamp between ({{startTime}} .. {{endTime}})
+          | where Level == "Error"
+          | where isnotempty(ExceptionType)
+          | extend ErrorSource = "exception", ErrorType = ExceptionType
+          | project Timestamp, Region, ServiceName, ErrorSource, ErrorType, TraceId;
+          let httpErrors = HttpRequests
+          | where Timestamp between ({{startTime}} .. {{endTime}})
+          | where StatusCode >= 400
+          | extend ErrorSource = "http", ErrorType = strcat("HTTP_", tostring(StatusCode))
+          | project Timestamp, Region, ServiceName, ErrorSource, ErrorType, TraceId;
+          let aggregated = union exceptions, httpErrors
+          {{errorTypeClause}}
+          {{#if region}}| where Region =~ {{region}}{{/if}}
+          {{#if serviceName}}| where ServiceName has {{serviceName}}{{/if}}
+          | extend TimeBucket = bin(Timestamp, {{timeBin}})
+          | summarize ErrorCount = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+              by TimeBucket, Region, ServiceName, ErrorSource, ErrorType
+          | where ErrorCount >= {{minCount}};
+          aggregated
+          | summarize TotalRows = count(), DistinctRegions = dcount(Region), DistinctServices = dcount(ServiceName)
+          | extend Page = {{page}}, PageSize = {{pageSize}},
+              TotalPages = toint(iif(TotalRows == 0, 0, ceiling(todouble(TotalRows) / {{pageSize}})))
+      - name: paged_results
+        title: "## Aggregate Error Page"
+        kql: |
+          let pageNumber = {{page}};
+          let pageSize = {{pageSize}};
+          let pageStart = (pageNumber - 1) * pageSize;
+          let exceptions = AppEvents
+          | where Timestamp between ({{startTime}} .. {{endTime}})
+          | where Level == "Error"
+          | where isnotempty(ExceptionType)
+          | extend ErrorSource = "exception", ErrorType = ExceptionType
+          | project Timestamp, Region, ServiceName, ErrorSource, ErrorType, TraceId;
+          let httpErrors = HttpRequests
+          | where Timestamp between ({{startTime}} .. {{endTime}})
+          | where StatusCode >= 400
+          | extend ErrorSource = "http", ErrorType = strcat("HTTP_", tostring(StatusCode))
+          | project Timestamp, Region, ServiceName, ErrorSource, ErrorType, TraceId;
+          let aggregated = union exceptions, httpErrors
+          {{errorTypeClause}}
+          {{#if region}}| where Region =~ {{region}}{{/if}}
+          {{#if serviceName}}| where ServiceName has {{serviceName}}{{/if}}
+          | extend TimeBucket = bin(Timestamp, {{timeBin}})
+          | summarize ErrorCount = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+              SampleTraceId = any(TraceId)
+              by TimeBucket, Region, ServiceName, ErrorSource, ErrorType
+          | where ErrorCount >= {{minCount}};
+          aggregated
+          {{sortClause}}
+          | serialize RowNumber = row_number()
+          | where RowNumber > pageStart and RowNumber <= (pageStart + pageSize)
+    responseTemplate: |
+      ### Aggregate Error Detection ###
+
+      Use `page` and `pageSize` to paginate large result sets.
+
+      {{results}}
+
+  - name: get_request_trace
+    type: templated
+    description: "Get full trace details for a specific request across inbound/error/outbound logs."
+    cluster: app-logs
+    schemaTipsRef: app-logs
+    parameters:
+      - name: traceId
+        type: string
+        required: true
+      - name: hoursBack
+        type: int
+        required: false
+        default: 24
+        validation:
+          min: 1
+          max: 168
+    queries:
+      - name: trace_timeline
+        title: "## Distributed Trace Timeline"
+        kql: |
+          let traceId = {{traceId}};
+          let timeRange = ago({{hoursBack}}h);
+          let inbound = HttpRequests
+          | where Timestamp >= timeRange
+          | where TraceId == traceId
+          | project Timestamp, Source = "Inbound", Method, Path, StatusCode, DurationMs
+          | extend Details = strcat("HTTP ", StatusCode, " - ", Method, " ", Path, " (", DurationMs, "ms)");
+          let errors = AppEvents
+          | where Timestamp >= timeRange
+          | where TraceId == traceId
+          | where Level == "Error"
+          | project Timestamp, Source = "Error", Level, Message, ExceptionType, ExceptionMessage
+          | extend Details = strcat(Level, ": ", coalesce(ExceptionType, ""), " - ", coalesce(ExceptionMessage, Message));
+          let outbound = OutboundRequests
+          | where Timestamp >= timeRange
+          | where TraceId == traceId
+          | project Timestamp, Source = "Outbound", Host, Method, Path, StatusCode, DurationMs
+          | extend Details = strcat("Dependency: ", Method, " ", Host, Path, " (", StatusCode, ", ", DurationMs, "ms)");
+          inbound
+          | union errors
+          | union outbound
+          | order by Timestamp asc
+          | take 100
+    responseTemplate: |
+      ### Trace Details ###
+
+      {{results}}
+
+  - name: get_table_schema
+    type: schema_inspect
+    description: "Get schema and sample row from a table."
+    cluster: app-logs
+    schemaTipsRef: app-logs
+    validTables: ["AppEvents", "HttpRequests", "OutboundRequests"]
+    parameters:
+      - name: tableName
+        type: string
+        required: true
+
+  - name: run_custom_query
+    type: raw_query
+    description: "Execute a custom read-only KQL query against the application logs database."
+    cluster: app-logs
+    schemaTipsRef: app-logs
+    parameters:
+      - name: kqlQuery
+        type: string
+        required: true
+
+  - name: search_incidents
+    type: templated
+    description: "Search incidents by team, status, severity, and age."
+    cluster: incidents
+    schemaTipsRef: incidents
+    parameters:
+      - name: teamName
+        type: string
+        required: true
+        description: "Owning team name to filter incidents by"
+      - name: status
+        type: enum
+        required: false
+        default: "all"
+        allowedValues: ["active", "mitigated", "all"]
+      - name: maxSeverity
+        type: int
+        required: false
+        default: 4
+        validation:
+          min: 0
+          max: 4
+      - name: daysBack
+        type: int
+        required: false
+        default: 7
+        validation:
+          min: 1
+          max: 30
+    computedParameters:
+      - name: statusClause
+        switch:
+          on: status
+          cases:
+            active: '| where Status == "ACTIVE"'
+            mitigated: '| where Status == "MITIGATED"'
+            all: '| where Status in ("ACTIVE", "MITIGATED")'
+          default: '| where Status in ("ACTIVE", "MITIGATED")'
+    queries:
+      - name: incident_search
+        title: "## Incident Results"
+        kql: |
+          IncidentsSnapshot()
+          | where OwningTeamName == {{teamName}}
+          {{statusClause}}
+          | where Severity <= {{maxSeverity}}
+          | where CreateDate >= ago({{daysBack}}d)
+          | project IncidentId, Title, Status, Severity, CreateDate, ModifiedDate
+          | order by Severity asc, CreateDate desc
+          | take 50
+    responseTemplate: |
+      ### Incidents ###
+
+      {{results}}
+
+  - name: get_incident_details
+    type: templated
+    description: "Get incident summary and description history."
+    cluster: incidents
+    schemaTipsRef: incidents
+    parameters:
+      - name: incidentId
+        type: long
+        required: true
+      - name: includeHistory
+        type: bool
+        required: false
+        default: true
+    queries:
+      - name: summary
+        title: "## Incident Summary"
+        kql: |
+          IncidentsSnapshot()
+          | where IncidentId == {{incidentId}}
+          | project IncidentId, Title, Status, Severity, CreateDate, ModifiedDate, OwningTeamName
+      - name: description_history
+        title: "## Description History"
+        condition: "includeHistory == true"
+        kql: |
+          IncidentDescriptions
+          | where IncidentId == {{incidentId}}
+          | project Date, ChangedBy, Text
+          | order by Date desc
+          | take 20
+      - name: current_description
+        title: "## Current Description"
+        condition: "includeHistory != true"
+        kql: |
+          IncidentDescriptions
+          | where IncidentId == {{incidentId}}
+          | summarize arg_max(Date, Text, ChangedBy) by IncidentId
+          | project LastUpdated = Date, Description = Text
+    responseTemplate: |
+      ### Incident Details ###
+
+      {{results}}
+
+  - name: run_incident_query
+    type: raw_query
+    description: "Execute a custom KQL query against the incidents database."
+    cluster: incidents
+    schemaTipsRef: incidents
+    parameters:
+      - name: kqlQuery
+        type: string
+        required: true

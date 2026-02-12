@@ -1,0 +1,97 @@
+server:
+  name: "kusto-mcp-enhanced"
+  version: "0.1.0"
+
+clusters:
+  my-logs:
+    clusterUri: "https://mycluster.westus2.kusto.windows.net"
+    database: "AppLogs"
+    auth:
+      method: default
+    queryTimeoutSeconds: 300
+
+safety:
+  blockDangerousPatterns: true
+
+resultFormat:
+  style: markdown_table
+  maxRows: 100
+  maxCellLength: 200
+
+schemaTips:
+  app-logs: |
+    - AppEvents: Timestamp, Level, Message, ExceptionType, ExceptionMessage, TraceId
+    - HttpRequests: Timestamp, Host, Method, Path, StatusCode, DurationMs, TraceId
+
+tools:
+  - name: search_errors
+    type: templated
+    description: "Search for application exceptions and HTTP errors."
+    cluster: my-logs
+    schemaTipsRef: app-logs
+    parameters:
+      - name: errorType
+        type: enum
+        required: false
+        default: "all"
+        allowedValues: ["exceptions", "http", "all"]
+      - name: hoursBack
+        type: int
+        required: false
+        default: 24
+        validation:
+          min: 1
+          max: 168
+      - name: topN
+        type: int
+        required: false
+        default: 20
+        validation:
+          min: 1
+          max: 100
+    queries:
+      - name: exceptions
+        title: "## Exception Summary"
+        condition: "errorType == 'exceptions' || errorType == 'all'"
+        kql: |
+          AppEvents
+          | where Timestamp >= ago({{hoursBack}}h)
+          | where Level == "Error"
+          | where isnotempty(ExceptionType)
+          | summarize Count=count(), FirstSeen=min(Timestamp), LastSeen=max(Timestamp), SampleMessage=any(ExceptionMessage), SampleTraceId=any(TraceId) by ExceptionType
+          | order by LastSeen desc
+          | take {{topN}}
+      - name: http_errors
+        title: "## HTTP Error Summary"
+        condition: "errorType == 'http' || errorType == 'all'"
+        kql: |
+          HttpRequests
+          | where Timestamp >= ago({{hoursBack}}h)
+          | where StatusCode >= 400
+          | summarize Count=count(), FirstSeen=min(Timestamp), LastSeen=max(Timestamp), SamplePath=any(Path), SampleTraceId=any(TraceId) by StatusCode
+          | order by LastSeen desc
+          | take {{topN}}
+    responseTemplate: |
+      ### Error Search Results ###
+
+      {{results}}
+
+  - name: run_custom_query
+    type: raw_query
+    description: "Execute a custom read-only KQL query."
+    cluster: my-logs
+    schemaTipsRef: app-logs
+    parameters:
+      - name: kqlQuery
+        type: string
+        required: true
+
+  - name: get_table_schema
+    type: schema_inspect
+    description: "Get schema and sample row for a table."
+    cluster: my-logs
+    validTables: ["AppEvents", "HttpRequests"]
+    parameters:
+      - name: tableName
+        type: string
+        required: true

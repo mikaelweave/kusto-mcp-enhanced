@@ -1,0 +1,21 @@
+server:
+  name: "kusto-mcp-enhanced"
+  version: "0.1.0"
+
+clusters:
+  sample:
+    clusterUri: "https://example.kusto.windows.net"
+    database: "Logs"
+    auth:
+      method: default
+    queryTimeoutSeconds: 300
+
+tools:
+  - name: run_custom_query
+    type: raw_query
+    description: "Run a custom KQL query"
+    cluster: sample
+    parameters:
+      - name: kqlQuery
+        type: string
+        required: true
